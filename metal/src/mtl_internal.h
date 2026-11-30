@@ -521,11 +521,12 @@ struct CmdIndirect { std::shared_ptr<const DrawState> state; IndirectDesc desc; 
 struct CmdQuery { MetalQueryHeap* heap; std::uint32_t index; bool begin; };
 struct CmdResolveQueries { MetalQueryHeap* heap; std::uint32_t first, count; MetalBuffer* dst; std::uint64_t offset; };
 struct CmdWriteTimestamp { MetalBuffer* buffer; std::uint64_t offset; };
+struct CmdCopyPlane { PlaneCopy copy; };
 
 using Cmd = std::variant<CmdBeginPass, CmdEndPass, CmdSetTargets, CmdClearTarget, CmdClearDepth, CmdDiscard, CmdDraw,
                          CmdCopyBuffer, CmdCopyBufferTexture, CmdBarrier, CmdWriteValue, CmdWaitValue, CmdBeginEvent,
                          CmdEndEvent, CmdDispatch, CmdDrawMesh, CmdIndirect, CmdQuery, CmdResolveQueries,
-                         CmdWriteTimestamp, CmdCopyTexture, CmdFillU32>;
+                         CmdWriteTimestamp, CmdCopyTexture, CmdFillU32, CmdCopyPlane>;
 
 class MetalCommandList final : public gpu::CommandList {
 public:
@@ -562,6 +563,7 @@ public:
     void copy_buffer_to_texture(const BufferTextureCopy& copy) override;
     void copy_texture_to_buffer(const BufferTextureCopy& copy) override;
     void copy_texture(const TextureCopy& copy) override;
+    void copy_plane(const PlaneCopy& copy) override;
     void fill_buffer_u32(gpu::Buffer* buffer, std::uint64_t offset, std::uint64_t size, std::uint32_t value) override;
     void barrier(std::span<const Barrier> barriers) override;
     void write_value(gpu::Buffer* buffer, std::uint64_t offset, std::uint64_t value, std::uint32_t bytes) override;
@@ -666,8 +668,12 @@ public:
         std::lock_guard lock(mutex_);
         return serial_ + open_;
     }
+    // copy_plane's bytes, with the submit lock held: one private buffer for the queue, grown when a copy needs more.
+    // Every copy that uses it joins before and after, so two copies never overlap on the GPU.
+    id<MTLBuffer> plane_scratch(std::uint64_t bytes);
 
 private:
+    id<MTLBuffer> plane_scratch_ = nil;
     static constexpr std::uint32_t kFencePool = 9;
     static constexpr std::uint32_t kMaxLive = kFencePool - 1;
     MetalDevice* device_;

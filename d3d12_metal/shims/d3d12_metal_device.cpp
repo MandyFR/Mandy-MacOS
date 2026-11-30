@@ -1961,6 +1961,7 @@ struct DeviceState {
     // defined after TitleTexture.
     std::mutex title_texture_mutex;
     std::map<std::uint64_t, std::shared_ptr<TitleTexture>> title_textures;
+    std::vector<std::uint64_t> mapped_titles;  // registry keys the title has mapped (title_texture_mutex)
     // Movie plane maps (find_bink_groups): pointer-like words of the guest stack around Map's ppData.
     std::mutex bink_candidate_mutex;
     std::vector<std::uintptr_t> bink_candidates;
@@ -7506,6 +7507,22 @@ std::mutex depth_storage_mutex;
 std::map<ID3D12Resource*, XboxDepthStorage> depth_storage_images;
 std::atomic<unsigned> depth_storage_count{0};
 
+// Depth-stencil textures the title asked a UAV of, by resource ID (Resource::note_uav_plane), for the replay's copies
+// at their UAV transitions; each entry is removed when its texture dies (Resource::UavPlanes).
+namespace depth_uav {
+bool planes_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("GTA6RT_METAL_DEPTH_UAV_PLANES");
+        return v && *v == '1';
+    }();
+    return on;
+}
+std::mutex mutex;
+std::map<leonida::ResourceId, Resource*> owners;
+std::atomic<unsigned> count{0};
+std::atomic<std::uint64_t> textures{0}, asked_planes{0}, asked_bytes{0}, made{0}, made_bytes{0}, refused{0};
+}  // namespace depth_uav
+
 constexpr bool xbox_depth_storage_desc(const D3D12_RESOURCE_DESC& desc) {
     const unsigned usages = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     return (unsigned(desc.Flags) & ~unsigned(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) == usages &&
@@ -7690,7 +7707,26 @@ public:
     VkImageAspectFlags aspects() const { return aspects_; }
     bool rgb96() const { return rgb96_; }
     std::uint64_t image_address() const { return image_address_; }
-    const Resource* depth_stencil_uav(UINT) const { return nullptr; }
+    const Resource* depth_stencil_uav(UINT plane) const {
+        if (plane > 1) return nullptr;
+        std::lock_guard lock(uav_planes_.mutex);
+        return uav_planes_.plane[plane];
+    }
+    // The colour plane a UAV of `plane` writes (made with no Metal texture: the replay makes it at the texture's first
+    // transition into UNORDERED_ACCESS). Without GTA6RT_METAL_DEPTH_UAV_PLANES=1 the texture is only counted.
+    void note_uav_plane(UINT plane, DXGI_FORMAT format);
+    // depth_uav_lookup: the planes and their copy kinds (gpu::PlaneCopyKind).
+    bool uav_planes(leonida::ResourceId out[2], std::uint32_t kinds[2]) const {
+        std::lock_guard lock(uav_planes_.mutex);
+        bool any = false;
+        for (UINT p = 0; p < 2; ++p) {
+            const Resource* plane = uav_planes_.plane[p];
+            out[p] = plane ? plane->id() : 0;
+            kinds[p] = p ? 2u : plane && plane->desc().Format == DXGI_FORMAT_R16_UNORM && binding_.format != DXGI_FORMAT_D16_UNORM ? 1u : 0u;
+            any |= plane != nullptr;
+        }
+        return any;
+    }
     bool is_shadow() const { return shadow_ != nullptr; }
     const DeviceState& device_state() const { return device_; }
     void* title_address() const { return title_address_; }
@@ -8152,6 +8188,59 @@ public:
         return E_NOTIMPL;
     }
 
+    static leonida::gpu::TextureDesc uav_plane_desc(const D3D12_RESOURCE_DESC& pd, std::uint32_t dxgi) {
+        namespace gpu = leonida::gpu;
+        gpu::TextureDesc d;
+        d.dimension = pd.DepthOrArraySize > 1 ? gpu::TextureDimension::tex2d_array : gpu::TextureDimension::tex2d;
+        d.format = dxgi;
+        d.width = std::uint32_t(pd.Width);
+        d.height = pd.Height;
+        d.depth_or_layers = pd.DepthOrArraySize;
+        d.mip_levels = 1;
+        d.usage = gpu::usage::copy | gpu::usage::pixel_format_view | gpu::usage::shader_read |
+                  gpu::usage::unordered_access | gpu::usage::render_target;
+        d.memory = gpu::MemoryKind::device_local;
+        d.label = "depth-stencil UAV plane";
+        return d;
+    }
+    // This resource is a depth-stencil texture's UAV plane: its Metal texture is made at its first use
+    // (back_title_texture through ensure_plane_thunk); views written before then wait in pending_views_.
+    HRESULT create_uav_plane(const Format& format) {
+        const std::uint32_t dxgi = metal_format(format.format);
+        if (!dxgi || desc_.MipLevels != 1 || desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return E_INVALIDARG;
+        deferred_desc_ = uav_plane_desc(desc_, dxgi);
+        deferred_label_ = deferred_desc_.label;
+        deferred_bytes_ = std::max<VkDeviceSize>(1, device_.gpu->texture_allocation_info(deferred_desc_).size);
+        ledger_ = leonida::metal_ledger::render_target;
+        deferred_.store(true, std::memory_order_release);
+        leonida::metal_ledger::add_deferred(deferred_bytes_, 1);
+        format_ = format.format;
+        aspects_ = format.aspects;
+        binding_.format = dxgi;
+        binding_.width = deferred_desc_.width;
+        binding_.height = deferred_desc_.height;
+        binding_.array_layers = desc_.DepthOrArraySize;
+        const leonida::BlockFormat block = copy_element();
+        binding_.block_bytes = block.bytes;
+        binding_.block_dim = block.block;
+        image_address_ = device_.next_image_address.fetch_add(align_up(std::max<std::uint64_t>(deferred_bytes_, 256), 256),
+                                                              std::memory_order_relaxed);
+        device_.note_image_address(image_address_, this);
+        binding_.owner = this;
+        binding_.ensure = &Resource::ensure_plane_thunk;
+        device_.context->add_resource(id(), binding_);
+        return S_OK;
+    }
+    static bool ensure_plane_thunk(void* self) {
+        auto* r = static_cast<Resource*>(self);
+        if (!r->back_title_texture()) return false;
+        if (!r->plane_counted_.exchange(true, std::memory_order_relaxed)) {
+            depth_uav::made.fetch_add(1, std::memory_order_relaxed);
+            depth_uav::made_bytes.fetch_add(r->texture_ ? r->texture_->size() : 0, std::memory_order_relaxed);
+        }
+        return true;
+    }
+
     bool belongs_to(const DeviceState& device) const { return &device_ == &device; }
 
     void make_reserved(D3D12_TEXTURE_LAYOUT layout) {
@@ -8567,7 +8656,80 @@ private:
     VkDeviceSize arena_offset_ = 0;
     bool in_arena_ = false;
     std::shared_ptr<const void> heap_range_;
+    std::atomic<bool> plane_counted_{false};
+    struct UavPlanes {
+        std::mutex mutex;
+        Resource* plane[2]{};
+        bool asked[2]{}, refused[2]{};
+        leonida::ResourceId key = 0;
+        ~UavPlanes();
+    };
+    mutable UavPlanes uav_planes_;
 };
+
+Resource::UavPlanes::~UavPlanes() {
+    if (key) {
+        std::lock_guard lock(depth_uav::mutex);
+        depth_uav::owners.erase(key);
+        depth_uav::count.fetch_sub(1, std::memory_order_relaxed);
+    }
+    for (Resource* p : plane)
+        if (p) p->Release();
+}
+
+void Resource::note_uav_plane(UINT plane, DXGI_FORMAT format) {
+    if (plane > 1 || !is_texture()) return;
+    {
+        std::lock_guard registry(depth_uav::mutex);
+        if (!uav_planes_.key) {
+            uav_planes_.key = id();
+            depth_uav::owners[uav_planes_.key] = this;
+            depth_uav::count.fetch_add(1, std::memory_order_relaxed);
+            depth_uav::textures.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    std::lock_guard lock(uav_planes_.mutex);
+    D3D12_RESOURCE_DESC pd{};
+    pd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    pd.Width = desc_.Width;
+    pd.Height = desc_.Height;
+    pd.DepthOrArraySize = desc_.DepthOrArraySize;
+    pd.MipLevels = 1;
+    pd.Format = format;
+    pd.SampleDesc.Count = 1;
+    pd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    pd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const bool shape = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc_.MipLevels == 1 &&
+                       desc_.SampleDesc.Count == 1;
+    const bool fits = shape && (plane ? format == DXGI_FORMAT_R8_UINT && (aspects_ & VK_IMAGE_ASPECT_STENCIL_BIT)
+                                      : (aspects_ & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+                                            (format == DXGI_FORMAT_R16_UNORM ||
+                                             (format == DXGI_FORMAT_R32_FLOAT && binding_.format != DXGI_FORMAT_D16_UNORM)));
+    const Format plane_format = fits ? device_.texture_format(pd) : Format{};
+    if (!uav_planes_.asked[plane]) {
+        uav_planes_.asked[plane] = true;
+        depth_uav::asked_planes.fetch_add(1, std::memory_order_relaxed);
+        if (const std::uint32_t dxgi = fits ? metal_format(plane_format.format) : 0)
+            depth_uav::asked_bytes.fetch_add(device_.gpu->texture_allocation_info(uav_plane_desc(pd, dxgi)).size,
+                                             std::memory_order_relaxed);
+    }
+    if (!depth_uav::planes_on() || uav_planes_.plane[plane] || uav_planes_.refused[plane]) return;
+    Resource* p = nullptr;
+    if (fits) {
+        p = new Resource(device_, pd, D3D12_HEAP_PROPERTIES{D3D12_HEAP_TYPE_DEFAULT}, D3D12_HEAP_FLAG_NONE);
+        if (FAILED(p->create_uav_plane(plane_format))) {
+            p->Release();
+            p = nullptr;
+        }
+    }
+    if (!p) {
+        uav_planes_.refused[plane] = true;
+        depth_uav::refused.fetch_add(1, std::memory_order_relaxed);
+        log_once("a depth-stencil UAV plane was not made; view format", int(format));
+        return;
+    }
+    uav_planes_.plane[plane] = p;
+}
 
 // DXGI -> Vulkan for vertex attributes, with each element's size for D3D12_APPEND_ALIGNED_ELEMENT.
 bool vertex_format(DXGI_FORMAT format, VkFormat& out, UINT& bytes) {
@@ -10494,6 +10656,7 @@ struct TitleTexture {
     bool full_hashed = false;
     bool every_byte() const { return mapped && layout.layout.size <= (4u << 20); }
     std::uint64_t fills = 0;
+    std::chrono::steady_clock::time_point filled_at{};  // the last fill (GTA6RT_METAL_STALE_PROBE)
     std::uintptr_t map_slot = 0;  // where Map stored the pointer it gave the title (ppData)
     bool bink = false;            // a plane of a movie's frame-buffer sets (BinkGroup): visited by set, not every pass
     std::uint32_t bink_tries = 0;
@@ -10540,6 +10703,8 @@ void DeviceState::title_texture_mapped(const void* resource, std::uint64_t addre
     const auto it = title_textures.find(address);
     if (it == title_textures.end() || it->second->resource != resource) return;
     TitleTexture& t = *it->second;
+    if (!t.mapped && std::find(mapped_titles.begin(), mapped_titles.end(), address) == mapped_titles.end())
+        mapped_titles.push_back(address);
     t.mapped = true;
     t.map_slot = reinterpret_cast<std::uintptr_t>(slot);
     t.memory.retry();
@@ -11383,6 +11548,29 @@ public:
                              static_cast<unsigned long long>(state_.title_window_cap >> 10));
             return true;
         });
+        state_.context->set_title_copy_probe([this](std::uint64_t address, std::uint64_t& fills, std::uint64_t& age_us) {
+            using C = leonida::MetalContext::TitleCopy;
+            std::unique_lock lock(state_.title_texture_mutex, std::try_to_lock);
+            if (!lock.owns_lock()) return C::busy;
+            auto it = state_.title_textures.upper_bound(address);
+            if (it == state_.title_textures.begin()) return C::none;
+            --it;
+            if (!it->second || (it->first != address && address - it->first >= it->second->span)) return C::none;
+            TitleTexture& t = *it->second;
+            fills = t.fills;
+            age_us = t.fills ? std::uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                 std::chrono::steady_clock::now() - t.filled_at).count())
+                             : 0;
+            if (t.gpu_written) return C::gpu_written;
+            if (!t.resource || !t.layout_known) return C::none;
+            if (t.resource->in_place()) return C::in_place;
+            if (!t.hashed || !title_texture_readable(t)) return C::none;
+            std::uint64_t now = 0;
+            if (!hash_guarded(reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(t.cpu)),
+                              std::size_t(t.readable_span()), now))
+                return C::none;
+            return now == t.hash && !t.stale ? C::fresh : C::stale;
+        });
         state_.context->set_console_source([this](std::uint64_t va, std::uint64_t& title) {
             std::lock_guard lock(state_.console_heap_mutex);
             for (const auto& heap : state_.console_heaps)
@@ -11438,24 +11626,55 @@ public:
             config.builders = builders ? unsigned(std::strtoul(builders, nullptr, 10)) : 2u;
             // GTA6RT_METAL_SHADER_DEBUG_OVERLAY (only with GTA6RT_METAL_GPU_DEBUG: its shaders write the debug buffer)
             // first, then GTA6RT_METAL_SHADER_OVERLAY (':'-separated, the first listed winning; "off": none; default
-            // the code-size rows first (pixel and compute helpers out of line, shaderc_msl/tools/wired2_rebuild.py),
-            // the thread-memory kernels, shaderc_msl round 9 (merge_typed_reads, loop_cap), then the mesh shaders whose
-            // staged outputs are thread variables, shaderc_msl/tools/mesh_out_private.py, then the mesh shaders packed
-            // or split under Metal's threadgroup limit, d3d12_metal/tools/mesh_tg_pack.py + msl_overlay.py, then the
-            // uint-output worker's integer-output pixel variants; each only when its file exists).
+            // the "overlay" lines of the defaults manifest, GTA6RT_METAL_DEFAULTS or d3d12_metal/tools/default_overlays.txt,
+            // in order, its "fmix32-overlay" first when the descriptor table hashes with fnv1a_fmix32; each only when
+            // its file exists).
             if (const char* d = std::getenv("GTA6RT_METAL_SHADER_DEBUG_OVERLAY"); d && *d) {
                 if (state_.context->gpu_debug()) config.overlays.push_back(d);
                 else std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_SHADER_DEBUG_OVERLAY ignored without "
                                           "GTA6RT_METAL_GPU_DEBUG=1\n");
             }
             const bool overlays_set = std::getenv("GTA6RT_METAL_SHADER_OVERLAY") && *std::getenv("GTA6RT_METAL_SHADER_OVERLAY");
-            const std::string overlays = env("GTA6RT_METAL_SHADER_OVERLAY",
-                                             (root + "/build/wired2-x86_64/psni/overlay.tsv:" + root + "/build/wired2-x86_64/csov/overlay.tsv:" +
-                                              root + "/build/mspeed-x86_64/overlay.tsv:" + root + "/build/expo-x86_64/rectvs/manifest.tsv:" + root + "/build/gpass-x86_64/mop/overlay.tsv:" + root +
-                                              "/build/tmem-x86_64/overlay.tsv:" + root +
-                                              "/build/mcc-x86_64/overlay.tsv:" + root +
-                                              "/build/d3d12_metal-msl-overrides/manifest.tsv:" + root +
-                                              "/build/uintps-x86_64/overlay.tsv").c_str());
+            std::string overlays = overlays_set ? std::string(std::getenv("GTA6RT_METAL_SHADER_OVERLAY")) : std::string();
+            if (!overlays_set) {
+                const std::string manifest = env("GTA6RT_METAL_DEFAULTS", (root + "/d3d12_metal/tools/default_overlays.txt").c_str());
+                const bool fmix = state_.bindless &&
+                                  state_.bindless->table().hash_kind() == leonida::DescriptorHashKind::fnv1a_fmix32;
+                std::vector<std::string> listed;
+                std::string fmix_overlay;
+                std::ifstream in(manifest == "off" ? std::string() : manifest);
+                if (manifest != "off" && !in)
+                    std::fprintf(stderr, "[rt] d3d12-metal: no defaults manifest %s: no default shader overlays\n",
+                                 manifest.c_str());
+                for (std::string line; std::getline(in, line);) {
+                    const std::size_t a = line.find_first_not_of(" \t");
+                    if (a == std::string::npos || line[a] == '#') continue;
+                    const std::size_t b = line.find_first_of(" \t", a);
+                    const std::size_t c = b == std::string::npos ? b : line.find_first_not_of(" \t", b);
+                    const std::string kw = line.substr(a, b - a);
+                    std::string path = c == std::string::npos ? std::string() : line.substr(c, line.find_last_not_of(" \t\r") + 1 - c);
+                    if (path.empty() || (kw != "overlay" && kw != "tier" && kw != "fmix32-overlay" && kw != "fmix32-tier")) {
+                        std::fprintf(stderr, "[rt] d3d12-metal: defaults manifest %s: bad line \"%s\"\n", manifest.c_str(),
+                                     line.c_str());
+                        std::abort();
+                    }
+                    if (path[0] != '/') path = root + "/" + path;
+                    if (kw == "overlay") listed.push_back(path);
+                    if (kw == "fmix32-overlay") fmix_overlay = path;
+                }
+                if (fmix) {
+                    if (fmix_overlay.empty() || !std::filesystem::exists(fmix_overlay)) {
+                        std::fprintf(stderr, "[rt] d3d12-metal: the table hashes with fnv1a_fmix32 but the defaults manifest "
+                                             "%s has no fmix32-overlay that exists (%s)\n",
+                                     manifest.c_str(), fmix_overlay.c_str());
+                        std::abort();
+                    }
+                    listed.insert(listed.begin(), fmix_overlay);
+                }
+                for (const auto& one : listed) overlays += (overlays.empty() ? "" : ":") + one;
+                std::fprintf(stderr, "[rt] d3d12-metal: default shader overlays from %s (%zu listed%s)\n", manifest.c_str(),
+                             listed.size(), fmix ? ", fmix32 rebuild first" : "");
+            }
             for (std::size_t at = 0; overlays != "off" && at <= overlays.size();) {
                 const std::size_t colon = std::min(overlays.find(':', at), overlays.size());
                 const std::string one = overlays.substr(at, colon - at);
@@ -12547,6 +12766,62 @@ public:
         }
     }
 
+    // GTA6RT_METAL_MAPPED_EVERY=1: the title textures the title maps and writes on the CPU (up to 1 MiB, copies, not in
+    // place) are checked at every submission and filled when their bytes changed, not only by a refresh pass, which
+    // runs at most once per LEONIDA_TITLE_TEXTURE_PERIOD_MS and is skipped while a view holds the registry. The GPU
+    // reads such a texture when the submission runs, as the console does; a pass that missed the title's latest write
+    // leaves it a frame or more old (the CPU occlusion depth the depth pyramid starts from: buildings culled).
+    static bool mapped_every_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("GTA6RT_METAL_MAPPED_EVERY");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        return on;
+    }
+    void refresh_mapped_titles() {
+        if (!mapped_every_on()) return;
+        using clock = std::chrono::steady_clock;
+        const auto start = clock::now();
+        std::unique_lock lock(state_.title_texture_mutex, std::defer_lock);
+        while (!lock.try_lock()) {
+            if (clock::now() - start > std::chrono::milliseconds(20)) {
+                mapped_lock_missed_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        const InTitleTextures inside;
+        std::uint64_t checked = 0, filled = 0;
+        for (const std::uint64_t address : state_.mapped_titles) {
+            const auto it = state_.title_textures.find(address);
+            if (it == state_.title_textures.end() || !it->second) continue;
+            TitleTexture& t = *it->second;
+            if (!t.mapped || t.gpu_written || !t.layout_known || !t.resource || t.bink || t.over_budget ||
+                t.resource->in_place() || t.unbound_bytes || t.layout.layout.size > (1u << 20) || !title_texture_readable(t))
+                continue;
+            std::uint64_t hash = 0;
+            if (!hash_guarded(reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(t.cpu)),
+                              std::size_t(t.readable_span()), hash))
+                continue;
+            ++checked;
+            if (t.hashed && hash == t.hash && !t.stale) continue;
+            if (fill_title_texture(t, false)) ++filled;
+        }
+        mapped_checks_.fetch_add(checked, std::memory_order_relaxed);
+        mapped_fills_.fetch_add(filled, std::memory_order_relaxed);
+        const std::uint64_t passes = mapped_passes_.fetch_add(1, std::memory_order_relaxed) + 1;
+        const std::int64_t now = clock::now().time_since_epoch().count();
+        if (now - mapped_logged_ >= std::chrono::duration_cast<clock::duration>(std::chrono::seconds(10)).count()) {
+            mapped_logged_ = now;
+            std::fprintf(stderr, "[rt] d3d12-metal: mapped title textures at every submission (GTA6RT_METAL_MAPPED_EVERY): "
+                                 "%llu submissions, %llu checks, %llu fills, %llu registry waits over 20 ms (skipped)\n",
+                         static_cast<unsigned long long>(passes),
+                         static_cast<unsigned long long>(mapped_checks_.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(mapped_fills_.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(mapped_lock_missed_.load(std::memory_order_relaxed)));
+        }
+    }
+
     // Before every submission (VulkanContext::set_before_execute), at most once per LEONIDA_TITLE_TEXTURE_PERIOD_MS
     // (16 by default, about a frame): the bytes of the textures filled from the title's memory are hashed, round
     // robin, until LEONIDA_TITLE_TEXTURE_CHECK_KB have been read (4096 by default; all of a small texture, about 3%
@@ -12557,6 +12832,7 @@ public:
     // watch on the title's pages: streaming memory would fault once a page.
     void refresh_title_textures() {
         if (t_in_title_textures) return;
+        refresh_mapped_titles();
         using clock = std::chrono::steady_clock;
         static const auto setting = [](const char* name, std::uint64_t fallback) {
             char text[16] = {};
@@ -13059,6 +13335,8 @@ private:
     TitleTextureStats title_stats_;                                 // under title_texture_mutex
     bool title_pass_ = false;                                      // in refresh_title_textures, likewise
     std::atomic<std::int64_t> title_refreshed_{0};                 // steady_clock ticks of the last pass
+    std::atomic<std::uint64_t> mapped_checks_{0}, mapped_fills_{0}, mapped_passes_{0}, mapped_lock_missed_{0};
+    std::int64_t mapped_logged_ = 0;                                // under title_texture_mutex
     std::atomic<std::uint64_t> refreshed_present_{~std::uint64_t(0)};  // LEONIDA_REFRESH_PER_FRAME: present of the last full refresh
 
     // LEONIDA_TITLE_FILL_ASYNC=1 (for runs that only need the title to go on): slot-70 views no longer fill or hash
@@ -13216,6 +13494,7 @@ private:
         t.full_hash = full;
         t.full_hashed = full_hashed;
         ++t.fills;
+        t.filled_at = std::chrono::steady_clock::now();
         ++title_stats_.fills;
         title_stats_.fill_bytes += span;
         return true;
@@ -14002,6 +14281,7 @@ private:
         t.hashed = true;
         t.stale = false;
         ++t.fills;
+        t.filled_at = std::chrono::steady_clock::now();
         ++title_stats_.fills;
         title_stats_.fill_bytes += span;
         return span;
@@ -16606,7 +16886,7 @@ public:
             log_once("unordered-access view of a texture with a counter resource; dimension", int(r->desc().Dimension));
             return;
         }
-        const bool depth_uav = r->depth_stencil_uav(0) != nullptr;
+        bool depth_uav = r->depth_stencil_uav(0) != nullptr;
         if (r->aspects() & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
             const UINT plane = !desc ? 0
                                : desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D      ? desc->Texture2D.PlaneSlice
@@ -16614,17 +16894,23 @@ public:
                                                                                            : 0;
             const std::uint64_t n = state_.depth_uav_requests[plane ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
             const D3D12_RESOURCE_DESC& rd = r->desc();
-            static std::mutex seen_mutex;
-            static std::set<std::tuple<int, int, UINT, std::uint64_t, UINT>> seen;
-            std::lock_guard seen_lock(seen_mutex);
-            if (seen.size() < 24 &&
-                seen.insert({int(rd.Format), desc ? int(desc->Format) : -1, plane, rd.Width, rd.Height}).second)
-                std::fprintf(stderr, "[rt] d3d12-metal: UAV asked of a depth-stencil texture (#%llu of plane %u): texture DXGI "
-                                     "%d %llux%u layers %u flags 0x%x, view format %d dimension %d, image 0x%llx\n",
-                             static_cast<unsigned long long>(n + 1), plane, int(rd.Format),
-                             static_cast<unsigned long long>(rd.Width), rd.Height, unsigned(rd.DepthOrArraySize),
-                             unsigned(rd.Flags), desc ? int(desc->Format) : -1, desc ? int(desc->ViewDimension) : -1,
-                             static_cast<unsigned long long>(r->image_address()));
+            {
+                static std::mutex seen_mutex;
+                static std::set<std::tuple<int, int, UINT, std::uint64_t, UINT>> seen;
+                std::lock_guard seen_lock(seen_mutex);
+                if (seen.size() < 24 &&
+                    seen.insert({int(rd.Format), desc ? int(desc->Format) : -1, plane, rd.Width, rd.Height}).second)
+                    std::fprintf(stderr, "[rt] d3d12-metal: UAV asked of a depth-stencil texture (#%llu of plane %u): texture DXGI "
+                                         "%d %llux%u layers %u flags 0x%x, view format %d dimension %d, image 0x%llx\n",
+                                 static_cast<unsigned long long>(n + 1), plane, int(rd.Format),
+                                 static_cast<unsigned long long>(rd.Width), rd.Height, unsigned(rd.DepthOrArraySize),
+                                 unsigned(rd.Flags), desc ? int(desc->Format) : -1, desc ? int(desc->ViewDimension) : -1,
+                                 static_cast<unsigned long long>(r->image_address()));
+            }
+            if (desc && plane < 2) {
+                const_cast<Resource*>(r)->note_uav_plane(plane, desc->Format);
+                depth_uav = r->depth_stencil_uav(plane) != nullptr;
+            }
         }
         if (!depth_uav && !(r->desc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
             log_once("unordered-access view of a texture created without ALLOW_UNORDERED_ACCESS; flags",
@@ -19105,12 +19391,42 @@ static HRESULT enable_depth_stencil_uav(ID3D12Resource* resource, D3D12_HEAP_FLA
 
 leonida::ResourceId uav_image_resource(ID3D12Resource* resource, std::uint64_t address) {
     const Resource* r = Resource::from<Resource>(resource);
-    if (!r || !r->depth_stencil_uav(0)) return resource_id(resource);
+    if (!r || (!r->depth_stencil_uav(0) && !r->depth_stencil_uav(1))) return resource_id(resource);
     for (UINT plane = 0; plane < 2; ++plane) {
         const Resource* storage = r->depth_stencil_uav(plane);
         if (storage && storage->image_address() == address) return storage->id();
     }
     return 0;
+}
+
+int depth_uav_lookup(leonida::ResourceId depth, leonida::ResourceId planes[2], std::uint32_t kinds[2]) {
+    if (!depth_uav::count.load(std::memory_order_relaxed)) return 0;
+    std::lock_guard lock(depth_uav::mutex);
+    const auto it = depth_uav::owners.find(depth);
+    if (it == depth_uav::owners.end()) return 0;
+    return it->second->uav_planes(planes, kinds) ? 2 : 1;
+}
+
+static std::atomic<std::uint64_t> depth_uav_events[16]{};
+static std::atomic<std::int64_t> depth_uav_reported_ms{0};
+
+void depth_uav_note(unsigned event, std::uint64_t n) {
+    if (event < 16) depth_uav_events[event].fetch_add(n, std::memory_order_relaxed);
+    const std::int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::int64_t last = depth_uav_reported_ms.load(std::memory_order_relaxed);
+    if (now - last < 10000 || !depth_uav_reported_ms.compare_exchange_strong(last, now)) return;
+    const auto e = [](unsigned i) { return static_cast<unsigned long long>(depth_uav_events[i].load(std::memory_order_relaxed)); };
+    const auto v = [](const std::atomic<std::uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+    std::fprintf(stderr,
+                 "[rt] d3d12-metal: depth-stencil UAV planes (%s): textures %llu, planes asked %llu (%.1f MiB if all made), "
+                 "made %llu (%.1f MiB), refused %llu; into UAV %llu legacy %llu enhanced, out of UAV %llu legacy %llu "
+                 "enhanced; copied in %llu out %llu layers (%.1f MiB); not copied: plane not made %llu, no depth texture "
+                 "%llu, undefined %llu, COMMON layout with UAV access %llu, planes off %llu in %llu out, no mip-0 range %llu\n",
+                 depth_uav::planes_on() ? "on" : "off, GTA6RT_METAL_DEPTH_UAV_PLANES=1 makes them", v(depth_uav::textures),
+                 v(depth_uav::asked_planes), double(v(depth_uav::asked_bytes)) / 1048576.0, v(depth_uav::made),
+                 double(v(depth_uav::made_bytes)) / 1048576.0, v(depth_uav::refused), e(0), e(2), e(1), e(3), e(4), e(5),
+                 double(e(6)) / 1048576.0, e(7), e(8), e(9), e(10), e(11), e(12), e(13));
 }
 
 void set_device_outer(ID3D12Device* device, IUnknown* outer) {
@@ -19589,3 +19905,10 @@ std::filesystem::path configured_shader_directory(std::string* error, const std:
 }
 
 }  // namespace rt::d3d12
+
+namespace leonida {
+int depth_uav_lookup(ResourceId depth, ResourceId planes[2], std::uint32_t kinds[2]) {
+    return rt::d3d12::depth_uav_lookup(depth, planes, kinds);
+}
+void depth_uav_note(unsigned event, std::uint64_t n) { rt::d3d12::depth_uav_note(event, n); }
+}  // namespace leonida

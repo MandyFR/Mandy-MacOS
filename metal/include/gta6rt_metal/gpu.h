@@ -767,6 +767,18 @@ struct TextureCopy {
     std::uint32_t width = 0, height = 0, depth = 1;
 };
 
+// v6: one plane of a depth-stencil texture into or out of a colour texture of the same size and layers (a D3D12 UAV of
+// that plane). Metal blits depth and stencil only to and from buffers, so the bytes go through a scratch buffer of the
+// queue; depth_unorm16 also converts float depth to 16-bit unorm (and back).
+enum class PlaneCopyKind : std::uint32_t { depth, depth_unorm16, stencil };
+struct PlaneCopy {
+    Texture* depth = nullptr;
+    Texture* colour = nullptr;
+    std::uint32_t first_layer = 0, layer_count = 1;
+    PlaneCopyKind kind = PlaneCopyKind::depth;
+    bool to_colour = true;
+};
+
 class CommandList {
 public:
     virtual ~CommandList() = default;
@@ -809,6 +821,7 @@ public:
     virtual void copy_texture_to_buffer(const BufferTextureCopy& copy) = 0;
     // v4. Ordered like the other copies (a blit encoder).
     virtual void copy_texture(const TextureCopy& copy) = 0;
+    virtual void copy_plane(const PlaneCopy& copy) = 0;
     // v4. Every 32-bit word of [offset, offset + size) becomes `value` (size a multiple of 4): a UAV clear of a raw,
     // structured or 32-bit typed buffer view. A compute dispatch, or a blit fill when the four bytes are equal.
     virtual void fill_buffer_u32(Buffer* buffer, std::uint64_t offset, std::uint64_t size, std::uint32_t value) = 0;

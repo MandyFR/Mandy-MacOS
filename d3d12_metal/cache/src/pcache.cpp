@@ -744,33 +744,66 @@ bool same_dir(const std::string& a, const std::string& b) {
     return ::stat(a.c_str(), &x) == 0 && ::stat(b.c_str(), &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
 }
 
-// GTA6RT_METAL_ARCHIVE_TIERS: "off", or directories separated by ':'. Unset: the world tier
-// (<port>/build/pc7/arch-world) and the default code-size overlays' tier pipelines, each when it exists.
+std::vector<std::string> split_colons(const char* v) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (const char* c = v;; ++c) {
+        if (*c == ':' || !*c) {
+            if (!cur.empty()) out.push_back(cur);
+            cur.clear();
+            if (!*c) break;
+        } else {
+            cur += *c;
+        }
+    }
+    return out;
+}
+
+// GTA6RT_METAL_ARCHIVE_TIERS: "off", or directories separated by ':'. Unset: the "tier" lines of the defaults manifest
+// (GTA6RT_METAL_DEFAULTS, else <port>/d3d12_metal/tools/default_overlays.txt; "off": none), each when it exists, and
+// its "fmix32-tier" first when the descriptor table hashes with fnv1a_fmix32 (the rule of metal_bindless.cpp's
+// table_hash_kind: GTA6RT_METAL_TABLE_HASH, else the manifest's fmix32-overlay exists and is in the overlay list).
 std::vector<std::string> resolve_tiers(const std::string& own) {
     std::vector<std::string> out, want;
     const char* v = std::getenv("GTA6RT_METAL_ARCHIVE_TIERS");
     if (v && std::string(v) == "off") return out;
     if (v && *v) {
-        std::string cur;
-        for (const char* c = v;; ++c) {
-            if (*c == ':' || !*c) {
-                if (!cur.empty()) want.push_back(cur);
-                cur.clear();
-                if (!*c) break;
-            } else {
-                cur += *c;
-            }
-        }
+        want = split_colons(v);
     } else {
         const char* root = std::getenv("GTA6RT_SOURCE_ROOT");
 #ifdef GTA6RT_D3D12_METAL_PORT_ROOT
-        if (!root) root = GTA6RT_D3D12_METAL_PORT_ROOT;
+        if (!root || !*root) root = GTA6RT_D3D12_METAL_PORT_ROOT;
 #endif
-        if (root) {
-            want.push_back(std::string(root) + "/build/pc7/arch-world");
-            want.push_back(std::string(root) + "/build/wired2-x86_64/csov/arch");
-            want.push_back(std::string(root) + "/build/wired2-x86_64/psni/arch");
+        const char* m = std::getenv("GTA6RT_METAL_DEFAULTS");
+        const std::string manifest = m && *m ? std::string(m)
+                                     : root  ? std::string(root) + "/d3d12_metal/tools/default_overlays.txt"
+                                             : std::string();
+        std::ifstream in(manifest == "off" ? std::string() : manifest);
+        std::string fmix_overlay, fmix_tier;
+        for (std::string line; std::getline(in, line);) {
+            const std::size_t a = line.find_first_not_of(" \t");
+            if (a == std::string::npos || line[a] == '#') continue;
+            const std::size_t b = line.find_first_of(" \t", a);
+            const std::size_t c = b == std::string::npos ? b : line.find_first_not_of(" \t", b);
+            if (c == std::string::npos) continue;
+            const std::string kw = line.substr(a, b - a);
+            std::string path = line.substr(c, line.find_last_not_of(" \t\r") + 1 - c);
+            if (path[0] != '/' && root) path = std::string(root) + "/" + path;
+            if (kw == "tier") want.push_back(path);
+            if (kw == "fmix32-overlay") fmix_overlay = path;
+            if (kw == "fmix32-tier") fmix_tier = path;
         }
+        const char* h = std::getenv("GTA6RT_METAL_TABLE_HASH");
+        const char* ov = std::getenv("GTA6RT_METAL_SHADER_OVERLAY");
+        bool fmix = false;
+        if (h && *h) {
+            fmix = std::string(h) == "fnv1a_fmix32" || std::string(h) == "fmix32";
+        } else if (!fmix_overlay.empty() && ::access(fmix_overlay.c_str(), R_OK) == 0) {
+            fmix = !ov || !*ov;
+            if (!fmix)
+                for (const auto& o : split_colons(ov)) fmix = fmix || same_dir(o, fmix_overlay);
+        }
+        if (fmix && !fmix_tier.empty()) want.insert(want.begin(), fmix_tier);
     }
     for (const auto& d : want)
         if (is_dir(d) && !same_dir(d, own)) out.push_back(d);

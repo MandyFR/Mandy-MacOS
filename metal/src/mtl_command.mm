@@ -197,6 +197,15 @@ void MetalCommandList::copy_texture(const TextureCopy& copy) {
     push(CmdCopyTexture{copy});
 }
 
+void MetalCommandList::copy_plane(const PlaneCopy& copy) {
+    if (!copy.depth || !copy.colour) {
+        error_ = "copy_plane with a null texture";
+        return;
+    }
+    if (!copy.layer_count) return;
+    push(CmdCopyPlane{copy});
+}
+
 void MetalCommandList::fill_buffer_u32(gpu::Buffer* buffer, std::uint64_t offset, std::uint64_t size,
                                        std::uint32_t value) {
     if (!buffer || (offset & 3) || (size & 3)) {

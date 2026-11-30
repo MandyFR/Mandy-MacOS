@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace leonida {
 
@@ -68,8 +69,41 @@ struct MetalPresenter::Check {
         std::mutex mutex;
         std::string dir;
         std::uint64_t checked = 0, black = 0, dark = 0, run = 0, longest = 0, missed = 0, dumped_black = 0, idle = 0;
+        std::uint64_t banded = 0, lit_checked = 0;
         std::array<Slot, 3> slots;
     };
+
+    // A full-width horizontal band (spike r14-stencil stripe.py's smear test at half resolution): the share of sampled
+    // columns whose grey level differs by more than 35, with one sign, from the rows 16 above and 16 below; the
+    // highest row share and its row. Calibrated on dumped presents: band 0.34-0.77, clean 0.14-0.25.
+    static double band_score(const std::uint8_t* px, std::uint32_t width, std::uint32_t height, std::uint32_t pitch,
+                             std::uint32_t& at_row) {
+        const std::uint32_t w = width / 2, h = height / 2;
+        at_row = 0;
+        if (w < 16 || h < 32) return 0.0;
+        std::vector<std::int16_t> grey(std::size_t(w) * h);
+        for (std::uint32_t y = 0; y < h; ++y) {
+            const std::uint8_t* row = px + std::size_t(2 * y) * pitch;
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const std::uint8_t* p = row + std::size_t(2 * x) * 4;
+                grey[std::size_t(y) * w + x] = std::int16_t((p[0] + 2 * p[1] + p[2]) / 4);
+            }
+        }
+        double best = 0.0;
+        for (std::uint32_t y = 8; y + 8 < h; ++y) {
+            std::uint32_t n = 0;
+            const std::int16_t* v = &grey[std::size_t(y) * w];
+            const std::int16_t* a = v - std::size_t(8) * w;
+            const std::int16_t* b = v + std::size_t(8) * w;
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const int da = v[x] - a[x], db = v[x] - b[x];
+                n += (da > 35 && db > 35) || (da < -35 && db < -35);
+            }
+            const double share = double(n) / double(w);
+            if (share > best) best = share, at_row = 2 * y;
+        }
+        return best;
+    }
     std::shared_ptr<State> state;
     std::unique_ptr<gpu::Fence> fence;
     std::uint64_t value = 0, last_upscaled = 0;
@@ -108,12 +142,17 @@ struct MetalPresenter::Check {
         const double m0 = sum[0] / double(n ? n : 1), m1 = sum[1] / double(n ? n : 1), m2 = sum[2] / double(n ? n : 1);
         const double luma = 0.2126 * m0 + 0.7152 * m1 + 0.0722 * m2;
         const bool black = share < 0.05, dark = !black && luma < 8.0;
+        std::uint32_t band_row = 0;
+        const double band = black ? 0.0 : band_score(px, slot.width, slot.height, slot.pitch, band_row);
+        const bool banded = band >= 0.30;
         std::string file;
         {
             std::lock_guard lock(s.mutex);
             ++s.checked;
             s.black += black;
             s.dark += dark;
+            s.lit_checked += !black;
+            s.banded += banded;
             s.run = black ? 0 : s.run + 1;
             s.longest = std::max(s.longest, s.run);
             if (!s.dir.empty() && ((black && s.dumped_black < 8) || s.checked % 20 == 1)) {
@@ -125,13 +164,15 @@ struct MetalPresenter::Check {
             }
             std::fprintf(stderr,
                          "[rt] d3d12-metal present check %llu (present %llu, upscaled %llu): %.1f%% lit, mean %.1f %.1f "
-                         "%.1f%s; non-black run %llu (longest %llu), black %llu, dark %llu, missed %llu\n",
+                         "%.1f%s; non-black run %llu (longest %llu), black %llu, dark %llu, missed %llu; band %.2f at "
+                         "row %u%s (%llu of %llu lit presents)\n",
                          static_cast<unsigned long long>(s.checked), static_cast<unsigned long long>(slot.present),
                          static_cast<unsigned long long>(slot.upscaled),
                          100.0 * share, m0, m1, m2, black ? " BLACK" : dark ? " dark" : "",
                          static_cast<unsigned long long>(s.run), static_cast<unsigned long long>(s.longest),
                          static_cast<unsigned long long>(s.black), static_cast<unsigned long long>(s.dark),
-                         static_cast<unsigned long long>(s.missed));
+                         static_cast<unsigned long long>(s.missed), band, band_row, banded ? " BAND" : "",
+                         static_cast<unsigned long long>(s.banded), static_cast<unsigned long long>(s.lit_checked));
         }
         if (!file.empty()) {
             std::vector<std::uint8_t> rgba(std::size_t(n) * 4);

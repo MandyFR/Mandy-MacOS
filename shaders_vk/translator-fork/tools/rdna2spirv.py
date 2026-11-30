@@ -44,6 +44,7 @@ import waterfall_fold  # noqa: E402  (translator-fork)
 import wave_uniform  # noqa: E402  (translator-fork)
 import speckle_fix  # noqa: E402  (translator-fork)
 import wround_halves  # noqa: E402  (translator-fork)
+import wave_pairs  # noqa: E402  (translator-fork)
 import wave64_halves  # noqa: E402
 import spirv_loop_guard  # noqa: E402
 
@@ -15820,6 +15821,7 @@ def assemble(gen):
         gen.uses_quad = bool(getattr(gen, "speckle_cs_lod", 0))
         gen.uses_bcast_first = False
         wround_halves.keep_shuffle_caps(gen)
+        wave_pairs.caps(gen)
         x_waves, x_mask, x_sched, x_sink = gen.x_sizes()
         x_zero = x_sink - x_mask           # mask and schedule words: zeroed before the first round
         x_threads = (gen.cs or gen.ms)["size"]
@@ -16886,6 +16888,8 @@ def assemble(gen):
                 "%live = OpLabel\n         OpReturn\n         OpFunctionEnd\n")
     else:
         tail = end_lock + "         OpReturn\n         OpFunctionEnd\n"
+    if wave_pairs.active(gen):
+        out, gen.body, tail = wave_pairs.transform(gen, out, gen.body, tail)
     insert_late_constants(gen, out, written)
     return split_big_switch(no_contraction(dedupe_types(
         "\n".join("         " + l if not l.startswith("%") or " = " not in l else l for l in out) +
@@ -18522,7 +18526,7 @@ def translate(path):
         g.scc_live = wave64_emulate_opt.scc_live_outs(blocks, succ)
         folds, fold_chain, absorbed = wave64_emulate_opt.find_local_exec_folds(
             blocks, raw_edges, succ, g.lane_masks, g.scc_live, g.mask_writes)
-        if STRUCTURED:
+        if STRUCTURED and wave_pairs.wants_plan(g):
             g.emulate_plan = wave64_emulate_opt.plan_structured_emulation(
                 blocks, raw_edges, succ, folds, fold_chain, absorbed, g.lane_masks, g.scc_live, g.x_lanes)
     g.fit_shared_memory()
@@ -19746,6 +19750,7 @@ def main():
                          "round's copy instead of starting a round of its own")
     speckle_fix.add_arguments(ap)
     wround_halves.add_arguments(ap)
+    wave_pairs.add_arguments(ap)
     ap.add_argument("--uniform-votes", action="store_true",
                     help="translator-fork: under --wave64-emulate, in workgroups of whole waves, a vote over a lane mask "
                          "whose bit is the same in all 64 lanes and a v_readfirstlane/v_readlane of a VGPR that is the "
@@ -19837,6 +19842,7 @@ def main():
     READLANE_BATCH = a.readlane_batch
     speckle_fix.configure(a)
     wround_halves.configure(a)
+    wave_pairs.configure(a)
     wave64_emulate_opt.BARRIER_TAIL = a.barrier_tail
     WAVE64_GRAPHICS = a.wave64_graphics
     BARY_FALLBACK = a.bary_fallback

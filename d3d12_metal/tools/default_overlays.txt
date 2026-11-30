@@ -1,0 +1,24 @@
+# The Metal path's default shader overlays and pipeline-archive tiers, in order. One list for every reader:
+#   shims/d3d12_metal_device.cpp  overlays, when GTA6RT_METAL_SHADER_OVERLAY is unset (the first listed wins a shader)
+#   cache/src/pcache.cpp          tiers, when GTA6RT_METAL_ARCHIVE_TIERS is unset
+#   src/metal_bindless.cpp        the descriptor hash, when GTA6RT_METAL_TABLE_HASH is unset (fmix32 lines below)
+#   d3d12_metal/tools/rehash_world.py, tools/setup.sh (setup builds every path named here)
+# GTA6RT_METAL_DEFAULTS=<file> reads another list ("off": no default overlays or tiers).
+# Lines: "overlay PATH" | "tier DIR" | "fmix32-overlay PATH" | "fmix32-tier DIR"; PATH relative to the port root; a
+# path that does not exist is skipped. fmix32-*: every library of the overlays above rebuilt with fnv1a_fmix32 lookups
+# (d3d12_metal/tools/rehash_world.sh). When that overlay exists the table hashes with fnv1a_fmix32, the overlay goes
+# first and its tier is added; rebuild it after any change to the overlay lines (it was built from them).
+
+overlay build/wired2-x86_64/psni/overlay.tsv
+overlay build/wired2-x86_64/csov/overlay.tsv
+overlay build/mspeed-x86_64/overlay.tsv
+overlay build/expo-x86_64/rectvs/manifest.tsv
+overlay build/gpass-x86_64/mop/overlay.tsv
+overlay build/tmem-x86_64/overlay.tsv
+overlay build/mcc-x86_64/overlay.tsv
+overlay build/d3d12_metal-msl-overrides/manifest.tsv
+overlay build/uintps-x86_64/overlay.tsv
+
+tier build/pc7/arch-world
+tier build/wired2-x86_64/csov/arch
+tier build/wired2-x86_64/psni/arch

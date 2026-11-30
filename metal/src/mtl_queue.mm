@@ -124,8 +124,27 @@ MetalQueue::MetalQueue(MetalDevice* device, QueueType type, id<MTLCommandQueue> 
 
 MetalQueue::~MetalQueue() {
     wait_idle(5'000'000'000ull);
+    if (plane_scratch_) device_->ledger().remove(MemoryCategory::internal, plane_scratch_.allocatedSize);
     device_->remove_queue(this);
     device_->collect_retired();
+}
+
+id<MTLBuffer> MetalQueue::plane_scratch(std::uint64_t bytes) {
+    if (plane_scratch_ && plane_scratch_.length >= bytes) return plane_scratch_;
+    const std::uint64_t size = std::max<std::uint64_t>((bytes + 0xfffff) & ~std::uint64_t(0xfffff), 4ull << 20);
+    id<MTLBuffer> b = [device_->mtl() newBufferWithLength:size options:MTLResourceStorageModePrivate];
+    if (!b) {
+        log("plane copy scratch of %llu bytes refused", (unsigned long long)size);
+        return nil;
+    }
+    b.label = @"plane copy scratch";
+    if (plane_scratch_) {
+        device_->ledger().remove(MemoryCategory::internal, plane_scratch_.allocatedSize);
+        device_->retire(plane_scratch_);
+    }
+    device_->ledger().add(MemoryCategory::internal, b.allocatedSize);
+    plane_scratch_ = b;
+    return b;
 }
 
 EncoderFences MetalQueue::open_encoder(Join mode, std::span<const void* const> untracked_targets) {
@@ -1802,6 +1821,7 @@ private:
     void indirect_rect(const CmdIndirect& c, MetalRenderPipeline* p);
     Prepared quad_prepass(const CmdDraw& d, const DrawState& s, bool* ok);
     id<MTLBuffer> scratch(std::uint64_t bytes, std::uint64_t* offset);
+    void copy_plane(const PlaneCopy& k);
     void keep(id object) {
         if (object) [kept_ addObject:object];
     }
@@ -2114,6 +2134,103 @@ id<MTLBuffer> Encoder::scratch(std::uint64_t bytes, std::uint64_t* offset) {
     return scratch_;
 }
 
+void Encoder::copy_plane(const PlaneCopy& k) {
+    auto* depth = static_cast<MetalTexture*>(k.depth);
+    auto* colour = static_cast<MetalTexture*>(k.colour);
+    const TextureDesc& cd = colour->desc();
+    const std::uint32_t w = cd.width, h = cd.height;
+    const bool stencil = k.kind == PlaneCopyKind::stencil;
+    const bool convert = k.kind == PlaneCopyKind::depth_unorm16;
+    const MTLPixelFormat dp = depth->format().pixel;
+    const bool combined = dp == MTLPixelFormatDepth32Float_Stencil8;
+    const std::uint32_t depth_bytes = stencil ? 1 : dp == MTLPixelFormatDepth16Unorm ? 2 : 4;
+    const std::uint32_t colour_bytes = colour->format().info.block_bytes;
+    const std::uint32_t layers = std::min(k.layer_count, cd.depth_or_layers > k.first_layer ? cd.depth_or_layers - k.first_layer : 0u);
+    const bool shape = depth->desc().width == w && depth->desc().height == h &&
+                       k.first_layer + layers <= depth->desc().depth_or_layers;
+    const bool sizes = convert ? depth_bytes == 4 && colour_bytes == 2 : depth_bytes == colour_bytes;
+    if (!layers || !shape || !sizes || (stencil && !combined)) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 8)
+            log("copy_plane refused: depth %ux%ux%u format %lu, colour %ux%ux%u %u B, kind %u, layers %u+%u", depth->desc().width,
+                depth->desc().height, depth->desc().depth_or_layers, (unsigned long)dp, w, h, cd.depth_or_layers,
+                colour_bytes, unsigned(k.kind), k.first_layer, k.layer_count);
+        return;
+    }
+    const MTLBlitOption opt = !combined ? MTLBlitOptionNone
+                              : stencil ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
+    const std::uint64_t depth_pitch = std::uint64_t(w) * depth_bytes, colour_pitch = std::uint64_t(w) * colour_bytes;
+    const std::uint64_t depth_slice = depth_pitch * h, colour_slice = colour_pitch * h;
+    const std::uint64_t colour_at = convert ? (depth_slice * layers + 255) & ~std::uint64_t(255) : 0;
+    id<MTLComputePipelineState> kernel =
+        convert ? d_->builtin_kernel(k.to_colour ? "gta6rt_depth_to_unorm16" : "gta6rt_unorm16_to_depth") : nil;
+    id<MTLBuffer> buffer = q_->plane_scratch(colour_at + colour_slice * layers);
+    if (!buffer || (convert && !kernel)) return;
+    end_encoder();
+    join_ = true;
+    const auto depth_blit = [&] {
+        id<MTLBlitCommandEncoder> b = blit();
+        for (std::uint32_t l = 0; l < layers; ++l) {
+            if (k.to_colour)
+                [b copyFromTexture:depth->mtl() sourceSlice:k.first_layer + l sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                        sourceSize:MTLSizeMake(w, h, 1) toBuffer:buffer destinationOffset:depth_slice * l
+                        destinationBytesPerRow:depth_pitch destinationBytesPerImage:depth_slice options:opt];
+            else
+                [b copyFromBuffer:buffer sourceOffset:depth_slice * l sourceBytesPerRow:depth_pitch
+                      sourceBytesPerImage:depth_slice sourceSize:MTLSizeMake(w, h, 1) toTexture:depth->mtl()
+                      destinationSlice:k.first_layer + l destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)
+                      options:opt];
+        }
+        if (!k.to_colour) discarded_.erase(k.depth);
+    };
+    const auto colour_blit = [&] {
+        id<MTLBlitCommandEncoder> b = blit();
+        for (std::uint32_t l = 0; l < layers; ++l) {
+            if (k.to_colour)
+                [b copyFromBuffer:buffer sourceOffset:colour_at + colour_slice * l sourceBytesPerRow:colour_pitch
+                      sourceBytesPerImage:colour_slice sourceSize:MTLSizeMake(w, h, 1) toTexture:colour->mtl()
+                      destinationSlice:k.first_layer + l destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            else
+                [b copyFromTexture:colour->mtl() sourceSlice:k.first_layer + l sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                        sourceSize:MTLSizeMake(w, h, 1) toBuffer:buffer destinationOffset:colour_at + colour_slice * l
+                        destinationBytesPerRow:colour_pitch destinationBytesPerImage:colour_slice];
+        }
+        if (k.to_colour) discarded_.erase(k.colour);
+    };
+    const auto step = [&] {
+        end_encoder();
+        join_ = true;
+    };
+    const auto convert_step = [&] {
+        id<MTLComputeCommandEncoder> e = compute();
+        [e setComputePipelineState:kernel];
+        note_work(kernel);
+        const std::uint32_t n = w * h * layers;
+        [e setBuffer:buffer offset:k.to_colour ? 0 : colour_at atIndex:0];
+        [e setBuffer:buffer offset:k.to_colour ? colour_at : 0 atIndex:1];
+        [e setBytes:&n length:sizeof n atIndex:2];
+        [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<std::uint32_t>(256, n), 1, 1)];
+    };
+    if (k.to_colour) {
+        depth_blit();
+        step();
+        if (convert) {
+            convert_step();
+            step();
+        }
+        colour_blit();
+    } else {
+        colour_blit();
+        step();
+        if (convert) {
+            convert_step();
+            step();
+        }
+        depth_blit();
+    }
+    step();
+}
+
 void Encoder::barrier(const CmdBarrier& c) {
     bool fenced = false;
     for (const Barrier& b : c.barriers) {
@@ -2142,7 +2259,7 @@ void Encoder::visit(const Cmd& cmd) {
                                              "discard", "draw", "copy_buffer", "copy_buffer_texture", "barrier",
                                              "write_value", "wait_value", "begin_event", "end_event", "dispatch",
                                              "draw_mesh", "indirect", "query", "resolve_queries", "write_timestamp",
-                                             "copy_texture", "fill_u32"};
+                                             "copy_texture", "fill_u32", "copy_plane"};
     static_assert(std::size(kNames) == std::variant_size_v<Cmd>);
     cause_ = kNames[cmd.index()];
     if (auto* c = std::get_if<CmdBeginPass>(&cmd)) {
@@ -2277,6 +2394,10 @@ void Encoder::visit(const Cmd& cmd) {
             [e dispatchThreads:MTLSizeMake(words, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(std::min<std::uint32_t>(64, words), 1, 1)];
         }
+    } else if (auto* c = std::get_if<CmdCopyPlane>(&cmd)) {
+        if (render_) end_encoder();
+        flush_clears();
+        copy_plane(c->copy);
     } else if (auto* c = std::get_if<CmdBarrier>(&cmd)) {
         barrier(*c);
     } else if (auto* c = std::get_if<CmdWriteValue>(&cmd)) {

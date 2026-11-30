@@ -31,6 +31,11 @@
 
 namespace leonida {
 
+// shims/d3d12_metal_device.cpp: the UAV planes of a depth-stencil texture (0: none asked, 1: asked but not made,
+// 2: planes; kinds are gpu::PlaneCopyKind) and the census of their transitions.
+int depth_uav_lookup(ResourceId depth, ResourceId planes[2], std::uint32_t kinds[2]);
+void depth_uav_note(unsigned event, std::uint64_t n);
+
 namespace {
 
 struct Resolved {
@@ -250,7 +255,89 @@ private:
         barrier_all(d3d12_state::unordered_access, d3d12_state::unordered_access, id ? resource(id) : nullptr);
     }
 
+    enum DepthUavEvent : unsigned {
+        uav_in_legacy, uav_out_legacy, uav_in_enhanced, uav_out_enhanced, uav_copied_in, uav_copied_out, uav_copied_bytes,
+        uav_no_plane, uav_no_depth, uav_undefined_in, uav_common_access, uav_off_in, uav_off_out, uav_no_span
+    };
+    struct DepthSpan {
+        std::uint32_t first = 0, count = 0;
+        unsigned planes = 0;
+    };
+    // A subresource index (all_subresources: every one) of a depth-stencil texture: its mip-0 layers and planes.
+    DepthSpan depth_span(ResourceId id, std::uint32_t index) {
+        if (index == all_subresources) return {0, ~0u, 3u};
+        const MetalBinding* b = binding(id, false);
+        const std::uint32_t mips = b ? std::max(1u, b->mip_levels) : 1u, layers = b ? std::max(1u, b->array_layers) : 1u;
+        if (index % mips) return {};
+        return {(index / mips) % layers, 1u, 1u << std::min(1u, index / (mips * layers))};
+    }
+    DepthSpan depth_span(ResourceId id, const BarrierSubresourceRange& r) {
+        if (!r.mip_count) return depth_span(id, r.index_or_first_mip);
+        if (r.index_or_first_mip) return {};
+        DepthSpan s{r.first_layer, r.layer_count, 0u};
+        for (std::uint32_t p = r.first_plane; p < 2 && p < r.first_plane + r.plane_count; ++p) s.planes |= 1u << p;
+        return s;
+    }
+    // The planes a UAV of a depth-stencil texture writes (depth_uav_lookup) hold its depth / stencil only while it is
+    // in UNORDERED_ACCESS: copied in at the transition into it (when its contents are defined) and out at the one out.
+    void depth_uav_copy(ResourceId id, const DepthSpan& span, bool in, bool defined, bool legacy) {
+        ResourceId planes[2] = {0, 0};
+        std::uint32_t kinds[2] = {0, 0};
+        const int found = depth_uav_lookup(id, planes, kinds);
+        if (!found) return;
+        if (!span.planes || !span.count) return depth_uav_note(uav_no_span, 1);
+        depth_uav_note(in ? (legacy ? uav_in_legacy : uav_in_enhanced) : (legacy ? uav_out_legacy : uav_out_enhanced), 1);
+        if (found == 1) return depth_uav_note(in ? uav_off_in : uav_off_out, 1);
+        const MetalBinding* d = binding(id, !in);
+        for (unsigned p = 0; p < 2; ++p) {
+            if (!(span.planes & (1u << p)) || !planes[p]) continue;
+            const MetalBinding* plane = binding(planes[p], in);
+            if (!plane || !plane->texture) {
+                depth_uav_note(uav_no_plane, 1);
+                continue;
+            }
+            if (in && !defined) {
+                depth_uav_note(uav_undefined_in, 1);
+                continue;
+            }
+            if (!d || !d->texture) {
+                depth_uav_note(uav_no_depth, 1);
+                continue;
+            }
+            const std::uint32_t layers = std::max(1u, d->array_layers);
+            if (span.first >= layers) continue;
+            gpu::PlaneCopy k;
+            k.depth = d->texture;
+            k.colour = plane->texture;
+            k.first_layer = span.first;
+            k.layer_count = std::min(span.count, layers - span.first);
+            k.kind = gpu::PlaneCopyKind(kinds[p]);
+            k.to_colour = in;
+            out_.copy_plane(k);
+            depth_uav_note(in ? uav_copied_in : uav_copied_out, k.layer_count);
+            depth_uav_note(uav_copied_bytes,
+                           std::uint64_t(plane->width) * plane->height * std::max(1u, plane->block_bytes) * k.layer_count);
+        }
+    }
+    static bool uav_layout(std::uint32_t layout) {
+        namespace l = d3d12_layout;
+        return layout == l::unordered_access || layout == l::direct_queue_unordered_access ||
+               layout == l::compute_queue_unordered_access;
+    }
+
     void record(const TransitionBarrier& c) {
+        namespace s = d3d12_state;
+        {
+            TextureBarrier t{};
+            t.resource = c.resource;
+            t.access_before = c.before;
+            t.access_after = c.after;
+            t.layout_before = t.layout_after = 0xfffffffe;
+            t.range.index_or_first_mip = c.subresource;
+            trace_depth_uav(t);
+        }
+        const bool was = c.before & s::unordered_access, now = c.after & s::unordered_access;
+        if (now && !was) depth_uav_copy(c.resource, depth_span(c.resource, c.subresource), true, true, true);
         gpu::Barrier b;
         b.type = gpu::BarrierType::transition;
         b.resource = resource(c.resource);
@@ -258,6 +345,7 @@ private:
         b.after = c.after;
         out_.barrier({&b, 1});
         context_.stats().barriers.fetch_add(1, std::memory_order_relaxed);
+        if (was && !now) depth_uav_copy(c.resource, depth_span(c.resource, c.subresource), false, true, true);
     }
     void record(const UavBarrier& c) {
         gpu::Barrier b;
@@ -274,10 +362,50 @@ private:
     }
     void record(const GlobalBarrier& c) { enhanced(c.access_before, c.access_after, 0); }
     void record(const BufferBarrier& c) { enhanced(c.access_before, c.access_after, c.resource); }
+    // GTA6RT_METAL_DEPTH_UAV_TRACE=N: the first N texture barriers of depth-stencil textures with UAVs, in full.
+    void trace_depth_uav(const TextureBarrier& c) {
+        static const long limit = [] {
+            const char* v = std::getenv("GTA6RT_METAL_DEPTH_UAV_TRACE");
+            return v ? std::strtol(v, nullptr, 10) : 0L;
+        }();
+        static std::atomic<long> seen{0};
+        if (limit <= 0 || seen.load(std::memory_order_relaxed) >= limit) return;
+        ResourceId planes[2];
+        std::uint32_t kinds[2];
+        const int found = depth_uav_lookup(c.resource, planes, kinds);
+        if (!found || (found == 1 && !uav_layout(c.layout_after) && !(c.access_after & d3d12_access::unordered_access)))
+            return;
+        const long n = seen.fetch_add(1, std::memory_order_relaxed);
+        if (n >= limit) return;
+        const MetalBinding* b = binding(c.resource, false);
+        std::fprintf(stderr, "[rt] d3d12-metal: depth UAV barrier #%ld queue %u res 0x%llx %ux%ux%u: sync 0x%x->0x%x access "
+                             "0x%x->0x%x layout %u->%u range %u+%u layers %u+%u planes %u+%u flags 0x%x\n",
+                     n, unsigned(queue_), static_cast<unsigned long long>(c.resource), b ? b->width : 0, b ? b->height : 0,
+                     b ? b->array_layers : 0, c.sync_before, c.sync_after, c.access_before, c.access_after, c.layout_before,
+                     c.layout_after, c.range.index_or_first_mip, c.range.mip_count, c.range.first_layer, c.range.layer_count,
+                     c.range.first_plane, c.range.plane_count, c.flags);
+    }
     void record(const TextureBarrier& c) {
+        namespace l = d3d12_layout;
+        trace_depth_uav(c);
+        const bool was = uav_layout(c.layout_before), now = uav_layout(c.layout_after);
+        const auto common_access = [](std::uint32_t layout, std::uint32_t access) {
+            return layout == l::direct_queue_common || layout == l::compute_queue_common ||
+                   (layout == l::common && (access & d3d12_access::unordered_access));
+        };
+        if ((common_access(c.layout_before, c.access_before) || common_access(c.layout_after, c.access_after)) &&
+            c.resource) {
+            ResourceId planes[2];
+            std::uint32_t kinds[2];
+            if (depth_uav_lookup(c.resource, planes, kinds)) depth_uav_note(uav_common_access, 1);
+        }
+        if (now && !was)
+            depth_uav_copy(c.resource, depth_span(c.resource, c.range), true,
+                           !(c.flags & texture_barrier_discard) && c.layout_before != l::undefined, false);
         if (c.flags & texture_barrier_discard)
             if (const MetalBinding* b = binding(c.resource, false); b && b->texture) out_.discard(b->texture);
         enhanced(c.access_before, c.access_after, c.resource);
+        if (was && !now) depth_uav_copy(c.resource, depth_span(c.resource, c.range), false, true, false);
     }
 
     void record(const ClearRenderTarget& c) {
@@ -1018,6 +1146,72 @@ private:
         else write();
     }
 
+    // GTA6RT_METAL_STALE_PROBE=<part of a pipeline name>[,...] (diagnostic): the T#s in the first 256 bytes of each
+    // table a matching dispatch names, asked of the device's title-texture registry: is the copy the GPU samples older
+    // than the title's bytes at encode? The first 600 dispatches in full, and a tally every 5 s.
+    void stale_probe(const char* name, const std::array<std::uint32_t, 32>& user_data) {
+        static const std::vector<std::string> parts = [] {
+            std::vector<std::string> out;
+            const char* v = std::getenv("GTA6RT_METAL_STALE_PROBE");
+            for (std::string s = v ? v : ""; !s.empty();) {
+                const auto comma = s.find(',');
+                if (comma) out.push_back(s.substr(0, comma));
+                s = comma == std::string::npos ? "" : s.substr(comma + 1);
+            }
+            return out;
+        }();
+        if (parts.empty() || !name) return;
+        if (std::none_of(parts.begin(), parts.end(), [&](const std::string& p) { return std::strstr(name, p.c_str()); }))
+            return;
+        using C = MetalContext::TitleCopy;
+        static const char* const kinds[] = {"none", "fresh", "stale", "busy", "in place", "gpu-written"};
+        std::uint64_t counts[6] = {};
+        std::string detail;
+        for (std::uint32_t i = 0; i < 32; ++i) {
+            const std::uint64_t table = user_data[i] & ~3ull;
+            if (table < 0x10000) continue;
+            std::uint32_t words[64] = {};
+            if (!read_va(table, words, sizeof words)) continue;
+            for (std::uint32_t k = 0; k + 8 <= 64; k += 4) {
+                gfx10::ImageWords iw{words[k], words[k + 1], words[k + 2], words[k + 3],
+                                     words[k + 4], words[k + 5], words[k + 6], words[k + 7]};
+                gfx10::Image img{};
+                if (!gfx10::is_image(iw) || !gfx10::decode(iw, img) || !img.address) continue;
+                std::uint64_t fills = 0, age_us = 0;
+                const C c = context_.title_copy(img.address, fills, age_us);
+                ++counts[int(c)];
+                if (c == C::none || detail.size() > 600) continue;
+                char t[160];
+                std::snprintf(t, sizeof t, " s%u+0x%x 0x%llx %ux%u fmt %u: %s (%llu fills, last %.1f ms ago);", i,
+                              k * 4, static_cast<unsigned long long>(img.address), img.width, img.height, img.format,
+                              kinds[int(c)], static_cast<unsigned long long>(fills), double(age_us) / 1000.0);
+                detail += t;
+            }
+        }
+        static std::mutex m;
+        static std::uint64_t dispatches = 0, total[6] = {}, shown = 0, since[6] = {}, since_dispatches = 0;
+        static auto last = std::chrono::steady_clock::now();
+        std::lock_guard lock(m);
+        ++dispatches, ++since_dispatches;
+        for (int j = 0; j < 6; ++j) total[j] += counts[j], since[j] += counts[j];
+        if (shown < 600) {
+            ++shown;
+            std::fprintf(stderr, "[rt] d3d12-metal: stale probe %s:%s\n", name, detail.empty() ? " no title copy" : detail.c_str());
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last < std::chrono::seconds(5)) return;
+        last = now;
+        std::fprintf(stderr, "[rt] d3d12-metal: stale probe tally (%s): last 5 s %llu dispatches: fresh %llu, stale %llu, "
+                             "busy %llu, in place %llu; all %llu dispatches: fresh %llu, stale %llu, busy %llu\n",
+                     parts.front().c_str(), static_cast<unsigned long long>(since_dispatches),
+                     static_cast<unsigned long long>(since[1]), static_cast<unsigned long long>(since[2]),
+                     static_cast<unsigned long long>(since[3]), static_cast<unsigned long long>(since[4]),
+                     static_cast<unsigned long long>(dispatches), static_cast<unsigned long long>(total[1]),
+                     static_cast<unsigned long long>(total[2]), static_cast<unsigned long long>(total[3]));
+        since_dispatches = 0;
+        for (auto& s : since) s = 0;
+    }
+
     void record(const Dispatch& c) {
         auto& st = context_.stats();
         MetalComputePipeline p;
@@ -1034,6 +1228,7 @@ private:
         }
         context_.note_work(Work::dispatch, Fate::recorded);
         if (MetalContext::census_on()) context_.note_census(p.name, "dispatch");
+        stale_probe(p.name, c.user_data);
         cs_capture(p.name, c.user_data, c.x, c.y, c.z, false);
         set_compute(p, c.user_data);
         out_.dispatch(c.x, c.y, c.z);
@@ -1066,6 +1261,7 @@ private:
             return unsupported("ExecuteIndirect with an unknown argument or count buffer");
         }
         context_.note_work(Work::indirect_dispatch, Fate::recorded);
+        stale_probe(p.name, c.user_data);
         static const bool capture_on = std::getenv("GTA6RT_METAL_CS_CAPTURE") != nullptr;
         if (const MetalBinding* ab = capture_on ? binding(c.argument_buffer, false) : nullptr; ab && ab->va) {
             std::uint32_t g[3] = {};

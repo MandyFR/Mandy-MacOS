@@ -8,6 +8,8 @@
 #   --data DIR      put the large outputs (about 32 GiB) on DIR: build/ moves to DIR/build and becomes a link
 #   --lists DIR     recipe lists (tools/setup/export_lists.sh): the shaders each overlay rebuilds and the world
 #                   pipeline list. Without them the overlays that need names and the pipeline tier are skipped.
+#                   The overlays, tiers and the fmix32 rebuild are the ones d3d12_metal/tools/default_overlays.txt
+#                   names (the list the game reads at start); the last stage checks that each one exists.
 #   --tier-from DIR build the pipeline tier from a run's archive directory (its pcache-manifest.txt) instead
 #   --jobs N        compile jobs, 1-3 (default 3)
 #   --only A,B      run only these stages, even if done; --from A: A and every later stage
@@ -24,7 +26,7 @@ T="$port/shaders_vk/translator/tools"
 S="$port/shaderc_msl/tools"
 D="$port/d3d12_metal/tools"
 
-STAGES="preflight binaries corpus bcpack store-pairs store-fit store-batch store-routes ov-mspeed ov-rectvs ov-mop ov-tmem ov-mcc ov-overrides ov-uintps catalog tier config"
+STAGES="preflight binaries corpus bcpack store-pairs store-fit store-batch store-routes ov-mspeed ov-rectvs ov-mop ov-tmem ov-mcc ov-overrides ov-uintps ov-psni ov-csov ov-sstruct ov-a64 ov-ednk ov-edni catalog tier rehash defaults-check config"
 
 # stage|time measured or inferred on the M4 Pro 24 GB this was written on|disk|basis
 COSTS='preflight|under 1 s|0|M
@@ -42,8 +44,16 @@ ov-tmem|2-5 min|1.4 MiB|M disk, I time
 ov-mcc|10-20 min at 2 jobs|0.25 GiB|M disk, I time
 ov-overrides|5-10 min|23 MiB|M disk, I time
 ov-uintps|18 min at 2 jobs (2,159 job-seconds)|0.25 GiB|M
+ov-psni|about 35 min at 2 jobs (3,913 job-seconds)|1.0 GiB|M job-seconds, I wall time
+ov-csov|about 1.5 h at 3 jobs (15,660 job-seconds)|0.55 GiB|M job-seconds, I wall time
+ov-sstruct|10-20 min (19 mesh shaders through the translator fork, two flag sets)|0.1 GiB|M disk, I time
+ov-a64|1-2 min|1 MiB|I
+ov-ednk|5-10 min at 2 jobs|60 MiB|M disk, I time
+ov-edni|1-3 min at 3 jobs (163 job-seconds)|50 MiB|M
 catalog|seconds|70 MiB|M
 tier|1.5-3 h cold at 3 jobs (2,121 world pipelines took 70 min)|3.1 GiB|M part, I total
+rehash|about 1 h 40 min at 3 jobs (libraries 49 min + pipelines 52 min, estimated from a measured sample)|3-5 GiB|M sample, I total
+defaults-check|under 1 s|0|M
 config|under 1 s|0|M'
 
 usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-64}"; }
@@ -91,7 +101,8 @@ store="$port/build/shaderc_msl"
 bin="$port/build/metal-play-x86_64/bin/gta6rt"
 prep="$port/build/setup-cache-x86_64/prepare_shaders"
 OVERLAYS="mspeed-x86_64 expo-x86_64 gpass-x86_64 tmem-x86_64 mcc-x86_64 d3d12_metal-msl-overrides uintps-x86_64"
-LINKED="shaderc_msl $OVERLAYS pc7 setup-tgpack"
+LINKED="shaderc_msl $OVERLAYS wired2-x86_64 sstruct-x86_64 speckle-x86_64 stencil-x86_64 edni-x86_64 rehash-fmix32 pc7 setup-tgpack"
+defaults="$port/d3d12_metal/tools/default_overlays.txt"
 
 find_py() {
     for c in python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
@@ -478,12 +489,117 @@ st_ov_uintps() {
     fi
 }
 
+manifest_paths() {
+    awk -v k="$1" '$1 == k && NF == 2 {print $2}' "$defaults" | while read -r o; do
+        case "$o" in /*) echo "$o" ;; *) echo "$port/$o" ;; esac
+    done
+}
+
 overlay_files() {
     local o
-    for o in uintps-x86_64/overlay.tsv d3d12_metal-msl-overrides/manifest.tsv mcc-x86_64/overlay.tsv tmem-x86_64/overlay.tsv \
-             gpass-x86_64/mop/overlay.tsv expo-x86_64/rectvs/manifest.tsv mspeed-x86_64/overlay.tsv; do
-        if [ "$dry" = 1 ] || [ -f "$port/build/$o" ]; then echo "$port/build/$o"; fi
+    manifest_paths overlay | tail -r | while read -r o; do
+        if [ "$dry" = 1 ] || [ -f "$o" ]; then echo "$o"; fi
     done
+}
+
+# The overlays the stages before ov-psni build: what the code-size and fork overlays are resolved through (the
+# workspace built them that way), as a defaults manifest of their own.
+base_defaults() {
+    local f="$state/base-overlays.txt" o
+    [ "$dry" = 1 ] && { echo "$f"; return 0; }
+    : >"$f"
+    for o in mspeed-x86_64/overlay.tsv expo-x86_64/rectvs/manifest.tsv gpass-x86_64/mop/overlay.tsv tmem-x86_64/overlay.tsv \
+             mcc-x86_64/overlay.tsv d3d12_metal-msl-overrides/manifest.tsv uintps-x86_64/overlay.tsv; do
+        echo "overlay build/$o" >>"$f"
+    done
+    echo "$f"
+}
+
+names_args() {
+    local n
+    if [ "$dry" = 1 ]; then echo "<names of $1>"; return 0; fi
+    while IFS= read -r n; do [ -n "$n" ] && printf '%s\n' "$n"; done <"$1"
+}
+
+st_ov_psni() {
+    local f w="$port/build/wired2-x86_64/psni"
+    f="$(names_for psni.names ps)" || { skip "no psni.names in --lists"; return 0; }
+    link_out wired2-x86_64
+    run mkdir -p "$w"
+    run env GTA6RT_METAL_DEFAULTS="$(base_defaults)" "$py" -I "$S/overlay_names.py" resolve "$w" "$f" --stages ps
+    run env WIRED2_PASSES=hash_noinline "$py" -I "$S/wired2_rebuild.py" build "$w" --jobs 2
+    run env WIRED2_PASSES=hash_noinline "$py" -I "$S/wired2_rebuild.py" overlay "$w"
+}
+
+st_ov_csov() {
+    local i m w="$port/build/wired2-x86_64"
+    i="$(names_for csov-int.names cs)" || { skip "no csov-int.names in --lists"; return 0; }
+    m="$(names_for csov-merge.names cs)" || m=""
+    link_out wired2-x86_64
+    run mkdir -p "$w/cs300" "$w/csov"
+    run env GTA6RT_METAL_DEFAULTS="$(base_defaults)" "$py" -I "$S/overlay_names.py" resolve "$w/cs300" "$i" --stages cs
+    run env WIRED2_PASSES=int_helpers_noinline "$py" -I "$S/wired2_rebuild.py" build "$w/cs300" --jobs "$jobs"
+    run env WIRED2_PASSES=int_helpers_noinline "$py" -I "$S/wired2_rebuild.py" overlay "$w/cs300"
+    local parts=()
+    if [ -n "$m" ]; then
+        run mkdir -p "$w/cssc"
+        run env GTA6RT_METAL_DEFAULTS="$(base_defaults)" "$py" -I "$S/overlay_names.py" resolve "$w/cssc" "$m" --stages cs
+        run env WIRED2_PASSES=int_helpers_noinline WIRED2_RECIPE_OPTS=merge_typed_reads "$py" -I "$S/wired2_rebuild.py" build "$w/cssc" --jobs 2
+        run env WIRED2_PASSES=int_helpers_noinline WIRED2_RECIPE_OPTS=merge_typed_reads "$py" -I "$S/wired2_rebuild.py" overlay "$w/cssc"
+        parts+=("$w/cssc/overlay.tsv")
+    fi
+    run "$py" -I "$S/overlay_names.py" merge "$w/csov/overlay.tsv" ${parts[@]+"${parts[@]}"} "$w/cs300/overlay.tsv"
+}
+
+st_ov_sstruct() {
+    local a b w="$port/build/sstruct-x86_64"
+    a="$(names_for sstruct-fold.names ms)" || a=""
+    b="$(names_for sstruct-ft.names ms)" || b=""
+    [ -n "$a$b" ] || { skip "no sstruct-*.names in --lists"; return 0; }
+    link_out sstruct-x86_64
+    run mkdir -p "$w/mesh"
+    local parts=()
+    if [ -n "$b" ]; then
+        run env GTA6RT_METAL_DEFAULTS="$(base_defaults)" "$py" -I "$S/sstruct.py" overlay "$w/ms-ft" --names-file "$b" --flags=--fold-waterfalls,--barrier-tail
+        parts+=("$w/ms-ft/overlay.tsv")
+    fi
+    if [ -n "$a" ]; then
+        run env GTA6RT_METAL_DEFAULTS="$(base_defaults)" "$py" -I "$S/sstruct.py" overlay "$w/ms-fold" --names-file "$a" --flags=--fold-waterfalls
+        parts+=("$w/ms-fold/overlay.tsv")
+    fi
+    run "$py" -I "$S/overlay_names.py" merge "$w/mesh/overlay.tsv" "${parts[@]}"
+}
+
+st_ov_a64() {
+    local f w="$port/build/speckle-x86_64" names=()
+    f="$(names_for a64.names ps)" || { skip "no a64.names in --lists"; return 0; }
+    link_out speckle-x86_64
+    run mkdir -p "$w/a64"
+    while IFS= read -r n; do names+=("$n"); done < <(names_args "$f")
+    run "$py" -I "$S/sstruct.py" spv "$w/spv-a64" "${names[@]}" --flags=--image-atomic64
+    run "$py" -I "$S/speckle_msl.py" rows "$w/a64" --spv "$w/spv-a64" --atomic64 --names-file "$f" --jobs 2
+}
+
+st_ov_ednk() {
+    local f w="$port/build/stencil-x86_64"
+    f="$(names_for ednk.names ps)" || { skip "no ednk.names in --lists"; return 0; }
+    link_out stencil-x86_64
+    run mkdir -p "$w/ednk"
+    run "$py" -I "$S/speckle_msl.py" rows "$w/ednk" --early-depth --names-file "$f" --jobs 2
+}
+
+st_ov_edni() {
+    local w="$port/build/edni-x86_64" parts=() o
+    for o in "$port/build/speckle-x86_64/a64/overlay.tsv" "$port/build/stencil-x86_64/ednk/overlay.tsv"; do
+        if [ "$dry" = 1 ] || [ -f "$o" ]; then parts+=("$o"); fi
+    done
+    [ "${#parts[@]}" -gt 0 ] || { skip "no a64 or ednk overlay"; return 0; }
+    link_out edni-x86_64
+    run mkdir -p "$w/ni"
+    run "$py" -I "$S/overlay_names.py" stack "$w/ni" "${parts[@]}" --stages ps
+    run env WIRED2_PASSES=hash_noinline "$py" -I "$S/wired2_rebuild.py" build "$w/ni" --jobs "$jobs"
+    run env WIRED2_PASSES=hash_noinline "$py" -I "$S/wired2_rebuild.py" overlay "$w/ni"
+    run "$py" -I "$S/overlay_names.py" merge "$w/overlay.tsv" "$w/ni/overlay.tsv" "${parts[@]}"
 }
 
 st_catalog() {
@@ -523,6 +639,21 @@ EOF
     fi
     run "$prep" --manifest "$m" --catalog "$port/build/pc7/catalog-setup.tsv" --archive-dir "$a" --jobs "$jobs" --title-jobs 1
     run cp "$m" "$a/pcache-tier.txt"
+    note "the catalog has every overlay of the defaults manifest, so this tier holds the pipelines its other tier lines add in a workspace"
+}
+
+st_rehash() {
+    local o
+    o="$(manifest_paths fmix32-overlay | tail -1)"
+    [ -n "$o" ] || { skip "the defaults manifest has no fmix32-overlay line"; return 0; }
+    [ "$dry" = 1 ] || [ -f "$port/build/pc7/arch-world/pcache-tier.txt" ] || { skip "no world tier (stage tier) to take the shader names from"; return 0; }
+    link_out "$(basename "$(dirname "$o")")"
+    note "every library of the overlays above rebuilt with fnv1a_fmix32 lookups into $(dirname "$o"); its tier: $(manifest_paths fmix32-tier | tail -1)"
+    run env REHASH_JOBS="$jobs" REHASH_PREPARE="$prep" "$D/rehash_world.sh" "$(dirname "$o")"
+}
+
+st_defaults_check() {
+    run "$py" -I "$S/overlay_names.py" check "$defaults"
 }
 
 st_config() {

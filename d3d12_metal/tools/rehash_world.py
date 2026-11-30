@@ -2,17 +2,24 @@
 """The Metal store's descriptor-table lookups from bare FNV-1a to fnv1a_fmix32 (portable/src/descriptor_table.h), for
 every library a world run loads, as one overlay placed first.
 
-  rehash_world.py plan WORK [--limit N] [--sample N]   resolve the tier's shaders through the default overlay list
+  rehash_world.py plan WORK [--limit N] [--sample N] [--names-from PCACHE_MANIFEST ...]
+                                                       resolve the shaders of the default tiers' pipelines (and of the
+                                                       pcache manifests named) through the default overlay list
   rehash_world.py build WORK [--jobs J]                one job per library (resumable: a finished job is skipped)
   rehash_world.py overlay WORK                         WORK/overlay.tsv (rows whose libraries changed) + WORK/report.json
   rehash_world.py manifest WORK                        WORK/prebuild.manifest.txt + WORK/catalog.tsv for prepare_shaders
+  rehash_world.py coverage WORK PCACHE_MANIFEST ...    shaders those runs used that the rebuild does not cover
+
+The overlay and tier lists are the defaults manifest's (d3d12_metal/tools/default_overlays.txt, or GTA6RT_METAL_DEFAULTS);
+its fmix32-* lines are not read here.
 
 A library's MSL comes from its sibling <key>.metal.gz / <key>.msl (the overlays keep the text they compiled), else it
 is rebuilt from the corpus SPIR-V with shaderc_msl.compile_one and the options its result row records (the row's own
 key is recomputed first: a mismatch fails the job). shaderc_msl.hash_fmix32 then wraps every 8-word FNV expression; a
 library with no lookup keeps its metallib. Sources this cannot read fail the job loudly (report.json lists them).
-Runs need: GTA6RT_METAL_TABLE_HASH=fnv1a_fmix32, GTA6RT_METAL_SHADER_OVERLAY=WORK/overlay.tsv:<default list>,
-GTA6RT_METAL_ARCHIVE_TIERS=<port>/build/pc7/arch-world:WORK/arch, SHADERC_HASH_KIND=fnv1a_fmix32 (on-demand builds).
+Use: "fmix32-overlay WORK/overlay.tsv" and "fmix32-tier WORK/arch" in the defaults manifest (the table then hashes with
+fnv1a_fmix32 and on-demand builds get SHADERC_HASH_KIND); or by hand GTA6RT_METAL_TABLE_HASH=fnv1a_fmix32,
+GTA6RT_METAL_SHADER_OVERLAY=WORK/overlay.tsv:<default list>, GTA6RT_METAL_ARCHIVE_TIERS=WORK/arch:<default tiers>.
 """
 import argparse
 import gzip
@@ -33,9 +40,37 @@ import shaderc_msl as R  # noqa: E402
 TIER = os.path.join(PORT, "build", "pc7", "arch-world", "pcache-tier.txt")
 MAIN = os.path.join(PORT, "build", "shaderc_msl", "runs", "main", "manifest.tsv")
 SPIRV = os.path.join(ROOT, "spike", "s2-make-game", "work", "shaders", "spirv")
-DEFAULT_OVERLAYS = ["build/mspeed-x86_64/overlay.tsv", "build/expo-x86_64/rectvs/manifest.tsv",
-                    "build/gpass-x86_64/mop/overlay.tsv", "build/tmem-x86_64/overlay.tsv", "build/mcc-x86_64/overlay.tsv",
-                    "build/d3d12_metal-msl-overrides/manifest.tsv", "build/uintps-x86_64/overlay.tsv"]
+DEFAULTS = os.environ.get("GTA6RT_METAL_DEFAULTS") or os.path.join(PORT, "d3d12_metal", "tools", "default_overlays.txt")
+
+
+def read_defaults(path=DEFAULTS):
+    """{"overlay": [...], "tier": [...], "fmix32-overlay": [...], "fmix32-tier": [...]}, paths as written (relative to
+    the port root unless absolute), in order. Fails loudly on a line it does not know."""
+    out = {"overlay": [], "tier": [], "fmix32-overlay": [], "fmix32-tier": []}
+    if path == "off":
+        return out
+    for n, line in enumerate(open(path), 1):
+        f = line.split()
+        if not f or f[0].startswith("#"):
+            continue
+        if len(f) != 2 or f[0] not in out:
+            raise SystemExit("%s:%d: bad line %r" % (path, n, line.rstrip("\n")))
+        out[f[0]].append(f[1])
+    return out
+
+
+DEFAULT_OVERLAYS = read_defaults()["overlay"]
+DEFAULT_TIERS = read_defaults()["tier"]
+
+
+def tier_manifests():
+    """The pcache-tier.txt of every default tier that has one (the world tier first when listed)."""
+    out = []
+    for t in DEFAULT_TIERS:
+        p = os.path.join(PORT, t, "pcache-tier.txt")
+        if os.path.exists(p):
+            out.append(p)
+    return out or [TIER]
 LIB_COLS = (4, 11, 12, 18, 19)
 KNOWN_PASSES = {"split_bindings", "x_buf_device", "dual_source", "output_variants", "lower_vertex_lane",
                 "vertex_for_tessellation", "drop_outputs", "shrink_lds", "noinline_hot_helpers", "merge_typed_reads",
@@ -92,19 +127,21 @@ def manifest_root(path):
     return os.path.normpath(os.path.join(os.path.dirname(path), m.group(1) if m else "."))
 
 
-def tier_names():
+def tier_names(sources=None):
     names = set()
-    for line in open(TIER):
-        if line.startswith("#"):
-            continue
-        for m in re.finditer(r"\b(?:vs|ps|ms|cs|os)=([^ @]+)@", line):
-            names.add(dec(m.group(1)))
+    for src in sources or [TIER]:
+        for line in open(src):
+            if line.startswith("#"):
+                continue
+            for m in re.finditer(r"\b(?:vs|ps|ms|cs|os)=([^ @\t]+)@", line):
+                names.add(dec(m.group(1)))
     return names
 
 
-def plan(work, limit, sample):
+def plan(work, limit, sample, names_from=()):
     os.makedirs(work, exist_ok=True)
-    names = tier_names()
+    sources = tier_manifests() + [os.path.abspath(p) for p in names_from]
+    names = tier_names(sources)
     won, jobs = {}, {}
     for ov in [os.path.join(PORT, o) for o in DEFAULT_OVERLAYS] + [MAIN]:
         if not os.path.exists(ov):
@@ -136,7 +173,8 @@ def plan(work, limit, sample):
     elif limit:
         order = order[:limit]
     p = {"names": len(names), "resolved": len(won), "unresolved": missing, "rows": won,
-         "jobs": [jobs[l] for l in order], "created": time.time()}
+         "jobs": [jobs[l] for l in order], "created": time.time(), "sources": sources,
+         "overlays": DEFAULT_OVERLAYS, "defaults": DEFAULTS}
     json.dump(p, open(os.path.join(work, "plan.json"), "w"))
     kinds = {}
     for j in p["jobs"]:
@@ -383,7 +421,11 @@ def prebuild_manifest(out, overlay_path, sources):
 
 def manifest(work):
     import subprocess
-    n, rows = prebuild_manifest(os.path.join(work, "prebuild.manifest.txt"), os.path.join(work, "overlay.tsv"), [TIER])
+    p = json.load(open(os.path.join(work, "plan.json")))
+    if p.get("overlays", DEFAULT_OVERLAYS) != DEFAULT_OVERLAYS:
+        raise SystemExit("the defaults manifest's overlays changed since the plan: plan again into a new WORK")
+    n, rows = prebuild_manifest(os.path.join(work, "prebuild.manifest.txt"), os.path.join(work, "overlay.tsv"),
+                                p.get("sources", [TIER]))
     print("prebuild manifest: %d pipelines for %d rows" % (n, rows))
     ovs = [os.path.join(PORT, o) for o in reversed(DEFAULT_OVERLAYS) if os.path.exists(os.path.join(PORT, o))]
     cmd = [sys.executable, "-I", os.path.join(PORT, "d3d12_metal", "cache", "tools", "catalog_merge.py"), "--base", MAIN]
@@ -392,16 +434,53 @@ def manifest(work):
     subprocess.run(cmd + ["--out", os.path.join(work, "catalog.tsv")], check=True)
 
 
+def coverage(work, manifests):
+    """Shaders the pcache MANIFESTS used whose winning row has a library with lookups the rebuild did not cover:
+    with fnv1a_fmix32 they would probe the table with the wrong hash."""
+    p = json.load(open(os.path.join(work, "plan.json")))
+    covered = set(p["rows"])
+    used = tier_names([os.path.abspath(m) for m in manifests])
+    miss = sorted(used - covered)
+    bad = []
+    for name in miss:
+        for ov in [os.path.join(PORT, o) for o in DEFAULT_OVERLAYS] + [MAIN]:
+            if not os.path.exists(ov):
+                continue
+            root = manifest_root(ov)
+            hit = None
+            for line in open(ov):
+                if line.startswith(name + "\t"):
+                    hit = line.rstrip("\n").split("\t")
+                    break
+            if hit is None:
+                continue
+            for c in LIB_COLS:
+                if c < len(hit) and hit[c] not in ("-", ""):
+                    lib = os.path.normpath(os.path.join(root, hit[c]))
+                    if lookup_count(lib, [name]) != 0:
+                        bad.append(name)
+                        break
+            break
+    print(json.dumps({"used": len(used), "not_in_plan": len(miss), "not_in_plan_with_lookups": len(bad)}))
+    for n in bad[:40]:
+        print("  " + n)
+    return 1 if bad else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["plan", "count", "build", "overlay", "manifest"])
+    ap.add_argument("cmd", choices=["plan", "count", "build", "overlay", "manifest", "coverage"])
     ap.add_argument("work")
+    ap.add_argument("extra", nargs="*")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--sample", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=3)
+    ap.add_argument("--names-from", action="append", default=[])
     a = ap.parse_args()
     if a.cmd == "plan":
-        plan(a.work, a.limit, a.sample)
+        plan(a.work, a.limit, a.sample, a.names_from)
+    elif a.cmd == "coverage":
+        return coverage(a.work, a.extra)
     elif a.cmd == "build":
         res = build(a.work, a.jobs)
         return 1 if any(r["status"] != "ok" for r in res) else 0

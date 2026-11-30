@@ -108,6 +108,14 @@ kernel void gta6rt_fill_u32(device uint* o [[buffer(0)]], constant uint2& p [[bu
 kernel void gta6rt_nop(device uint* o [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i == 0xffffffffu) o[0] = 0u;
 }
+kernel void gta6rt_depth_to_unorm16(device const float* src [[buffer(0)]], device ushort* dst [[buffer(1)]],
+                                    constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) dst[i] = ushort(rint(saturate(src[i]) * 65535.0f));
+}
+kernel void gta6rt_unorm16_to_depth(device const ushort* src [[buffer(0)]], device float* dst [[buffer(1)]],
+                                    constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) dst[i] = float(src[i]) / 65535.0f;
+}
 struct IndirectCountParams { uint src_word; uint stride_words; uint max_count; uint count_word; uint words; uint has_count; };
 kernel void gta6rt_indirect_count(device const uint* args [[buffer(0)]], device const uint* count [[buffer(1)]],
                                   device uint* out [[buffer(2)]], constant IndirectCountParams& p [[buffer(3)]],

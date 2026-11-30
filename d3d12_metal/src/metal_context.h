@@ -297,6 +297,14 @@ public:
     bool view_source(std::uint64_t slot, std::uint64_t& target, std::uint64_t& bytes) const {
         return view_source_ && view_source_(slot, target, bytes);
     }
+    // Diagnostics (GTA6RT_METAL_STALE_PROBE): what the device knows of a title texture copy at a T# address.
+    enum class TitleCopy : std::uint8_t { none, fresh, stale, busy, in_place, gpu_written };
+    using TitleCopyProbe = std::function<TitleCopy(std::uint64_t, std::uint64_t&, std::uint64_t&)>;
+    void set_title_copy_probe(TitleCopyProbe f) { title_copy_probe_ = std::move(f); }
+    // `age_us`: how long ago the copy was last filled from the title's bytes.
+    TitleCopy title_copy(std::uint64_t address, std::uint64_t& fills, std::uint64_t& age_us) const {
+        return title_copy_probe_ ? title_copy_probe_(address, fills, age_us) : TitleCopy::none;
+    }
 
 private:
     friend class MetalQueue;
@@ -361,6 +369,7 @@ private:
     std::unique_ptr<GpuDebug> gpu_debug_;
     std::function<bool(std::uint64_t, std::uint64_t&)> console_source_;
     std::function<bool(std::uint64_t, std::uint64_t&, std::uint64_t&)> view_source_;
+    TitleCopyProbe title_copy_probe_;
 };
 
 // GTA6RT_METAL_GPU_DEBUG=1: a 64 KiB shared buffer bound at Metal buffer index 30 of every object, mesh and fragment

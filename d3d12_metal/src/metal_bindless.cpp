@@ -5,7 +5,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <system_error>
 #include <thread>
 
 namespace leonida {
@@ -31,15 +34,53 @@ gpu::DescriptorKind kind_of(std::uint32_t binding) {
     return gpu::DescriptorKind::texture;
 }
 
-// GTA6RT_METAL_TABLE_HASH=fnv1a (default) | fnv1a_fmix32: the hash the table places keys with. Every module the store
-// and its overlays hand out must probe with the same kind (shaderc_msl `--hash-kind`, d3d12_metal/tools/rehash_world.sh);
-// the Metal store of round 14 is all bare FNV-1a.
+// The defaults manifest's fmix32-overlay (shims/d3d12_metal_device.cpp reads the same file) when it exists and the
+// overlays in use include it: unset GTA6RT_METAL_SHADER_OVERLAY, or a list naming it.
+std::string defaults_fmix32_overlay() {
+    const char* r = std::getenv("GTA6RT_SOURCE_ROOT");
+    const std::string root = r && *r ? r : GTA6RT_D3D12_METAL_PORT_ROOT;
+    const char* m = std::getenv("GTA6RT_METAL_DEFAULTS");
+    const std::string manifest = m && *m ? m : root + "/d3d12_metal/tools/default_overlays.txt";
+    std::ifstream in(manifest == "off" ? std::string() : manifest);
+    std::string found;
+    for (std::string line; std::getline(in, line);) {
+        const std::size_t a = line.find_first_not_of(" \t");
+        if (a == std::string::npos || line.compare(a, 15, "fmix32-overlay ") != 0) continue;
+        const std::size_t c = line.find_first_not_of(" \t", a + 15);
+        if (c == std::string::npos) continue;
+        found = line.substr(c, line.find_last_not_of(" \t\r") + 1 - c);
+        if (found[0] != '/') found = root + "/" + found;
+    }
+    std::error_code ec;
+    if (found.empty() || !std::filesystem::exists(found, ec)) return {};
+    const char* ov = std::getenv("GTA6RT_METAL_SHADER_OVERLAY");
+    if (!ov || !*ov) return found;
+    for (const char* s = ov; *s;) {
+        const char* e = std::strchr(s, ':');
+        const std::string one(s, e ? std::size_t(e - s) : std::strlen(s));
+        if (!one.empty() && std::filesystem::equivalent(one, found, ec)) return found;
+        if (!e) break;
+        s = e + 1;
+    }
+    return {};
+}
+
+// GTA6RT_METAL_TABLE_HASH=fnv1a | fnv1a_fmix32: the hash the table places keys with. Unset: fnv1a_fmix32 when the
+// defaults manifest's fmix32 rebuild is in use (defaults_fmix32_overlay), else fnv1a. Every module the store and its
+// overlays hand out must probe with the same kind (shaderc_msl `--hash-kind`, d3d12_metal/tools/rehash_world.sh), so
+// with fnv1a_fmix32 the store's on-demand builds get SHADERC_HASH_KIND too.
 DescriptorHashKind table_hash_kind() {
     const char* v = std::getenv("GTA6RT_METAL_TABLE_HASH");
-    const std::string k = v ? v : "";
-    if (k.empty() || k == "fnv1a") return DescriptorHashKind::fnv1a;
+    std::string k = v ? v : "";
+    std::string why = "GTA6RT_METAL_TABLE_HASH";
+    if (k.empty()) {
+        why = defaults_fmix32_overlay();
+        k = why.empty() ? "fnv1a" : "fnv1a_fmix32";
+    }
+    if (k == "fnv1a") return DescriptorHashKind::fnv1a;
     if (k == "fnv1a_fmix32" || k == "fmix32") {
-        std::fprintf(stderr, "[rt] d3d12-metal: descriptor hash table: fnv1a_fmix32 (GTA6RT_METAL_TABLE_HASH)\n");
+        setenv("SHADERC_HASH_KIND", "fnv1a_fmix32", 0);
+        std::fprintf(stderr, "[rt] d3d12-metal: descriptor hash table: fnv1a_fmix32 (%s)\n", why.c_str());
         return DescriptorHashKind::fnv1a_fmix32;
     }
     std::fprintf(stderr, "[rt] d3d12-metal: GTA6RT_METAL_TABLE_HASH=%s is not a hash kind (fnv1a, fnv1a_fmix32)\n", v);
